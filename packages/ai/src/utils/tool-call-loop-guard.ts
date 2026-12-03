@@ -4,6 +4,7 @@ import type { AssistantMessage, ToolCall, ToolResultMessage } from "../types";
 const LEGACY_INTENT_FIELD = "__intent";
 const RESULT_SUMMARY_LIMIT = 200;
 const ARGUMENT_SUMMARY_LIMIT = 400;
+const SHORT_CYCLE_LENGTHS = [2, 3] as const;
 const PATH_ARGUMENT_KEY =
 	/(?:^|[_-])(?:paths?|files?|filepaths?|filenames?|dirs?|directories?|cwd|urls?|uris?)(?:[_-]|$)/i;
 /** Argument keys whose changing value advances through a result set instead of repeating it. */
@@ -28,6 +29,8 @@ export interface ToolCallLoopTurn {
 	readonly injectedContext?: boolean;
 	/** Calls that named no tool the harness could resolve, so nothing ran. */
 	readonly unresolvedToolCallIds?: readonly string[];
+	/** Also detect short cycles of identical calls and results. */
+	readonly detectShortCycles?: boolean;
 }
 
 /**
@@ -41,6 +44,7 @@ export interface RepeatedToolCallDetection {
 	readonly kind: "repeated_tool_call" | "unresolved_tool_call";
 	readonly toolName: string;
 	readonly count: number;
+	readonly cycleLength?: number;
 	readonly resultSummary: string;
 	readonly argumentsSummary: string;
 }
@@ -124,8 +128,7 @@ function summarizeToolResult(toolResults: readonly ToolResultMessage[], toolCall
 }
 
 /**
- * Detects tool-call loops across model turns: consecutive identical calls, and
- * consecutive turns whose every call failed to resolve to a tool.
+ * Detects consecutive identical calls, short cycles, and streaks of unresolved calls.
  */
 export class ToolCallLoopGuard {
 	#threshold: number;
@@ -136,6 +139,8 @@ export class ToolCallLoopGuard {
 	#lastNormalizedHash: string | undefined;
 	#lastAssistantText: string | undefined;
 	#unresolvedCount = 0;
+	#recentCycleHashes: bigint[] = [];
+	#cycleMatches = { 2: 0, 3: 0 };
 
 	/** Keeps transport-specific exemption policy outside the shared repetition detector. */
 	constructor(options: ToolCallLoopGuardOptions) {
@@ -165,6 +170,7 @@ export class ToolCallLoopGuard {
 			this.#lastNormalizedHash = undefined;
 			this.#lastAssistantText = undefined;
 			this.#unresolvedCount = 0;
+			this.#resetShortCycles();
 			return null;
 		}
 		const unresolvedIds = turn.unresolvedToolCallIds;
@@ -188,16 +194,15 @@ export class ToolCallLoopGuard {
 				this.#lastNormalizedHash = undefined;
 				this.#lastAssistantText = undefined;
 				this.#unresolvedCount = 0;
+				this.#resetShortCycles();
 			}
 			return null;
 		} else {
 			this.#unresolvedCount = 0;
 		}
 
-		const canonicalCalls = toolCalls
-			.map(tc => JSON.stringify([tc.name, canonicalizeToolCallValue(tc.arguments)]))
-			.sort();
-		const turnHash = JSON.stringify(canonicalCalls);
+		const canonicalCalls = toolCalls.map(tc => JSON.stringify([tc.name, canonicalizeToolCallValue(tc.arguments)]));
+		const turnHash = JSON.stringify(canonicalCalls.toSorted());
 		const normalizedCalls = toolCalls
 			.map(tc => JSON.stringify([tc.name, normalizeToolCallValue(tc.arguments)]))
 			.sort();
@@ -223,14 +228,55 @@ export class ToolCallLoopGuard {
 		this.#lastNormalizedHash = assistantText.length > 0 ? normalizedHash : undefined;
 		this.#lastAssistantText = assistantText.length > 0 ? assistantText : undefined;
 
+		const cycleLength = turn.detectShortCycles ? this.#recordShortCycle(turn, toolCalls, canonicalCalls) : undefined;
 		// The unresolved streak wins a tie: "that tool does not exist" is the
 		// corrective an identical miss needs, not "change the arguments".
 		if (this.#unresolvedCount >= this.#threshold) {
 			return this.#detection("unresolved_tool_call", toolCalls[toolCalls.length - 1]!, this.#unresolvedCount, turn);
 		}
-		if (this.#count < this.#threshold) return null;
+		const repeatedTurn = this.#count >= this.#threshold;
+		if (!repeatedTurn && cycleLength === undefined) return null;
 		const reportCall = toolCalls.find(tc => !this.#isExemptCall(tc, turn.toolResults)) ?? toolCalls[0]!;
-		return this.#detection("repeated_tool_call", reportCall, this.#count, turn);
+		if (repeatedTurn) return this.#detection("repeated_tool_call", reportCall, this.#count, turn);
+		return { ...this.#detection("repeated_tool_call", reportCall, this.#threshold, turn), cycleLength };
+	}
+
+	#resetShortCycles(): void {
+		this.#recentCycleHashes.length = 0;
+		this.#cycleMatches[2] = 0;
+		this.#cycleMatches[3] = 0;
+	}
+
+	#recordShortCycle(
+		turn: ToolCallLoopTurn,
+		calls: readonly ToolCall[],
+		canonicalCalls: readonly string[],
+	): number | undefined {
+		if (turn.injectedContext || turn.unresolvedToolCallIds?.length) {
+			this.#resetShortCycles();
+			return undefined;
+		}
+		const pairs: string[] = [];
+		for (const [index, call] of calls.entries()) {
+			const result = turn.toolResults.find(candidate => candidate.toolCallId === call.id);
+			if (!result) {
+				this.#resetShortCycles();
+				return undefined;
+			}
+			// Match the model-visible output without provider IDs, timestamps or execution metadata.
+			pairs.push(JSON.stringify([canonicalCalls[index], result.isError, result.content]));
+		}
+		const hash = Bun.hash.xxHash64(JSON.stringify(pairs.sort()));
+		let detectedLength: number | undefined;
+		for (const length of SHORT_CYCLE_LENGTHS) {
+			const previous = this.#recentCycleHashes.at(-length);
+			this.#cycleMatches[length] = hash === previous ? this.#cycleMatches[length] + 1 : 0;
+			// The first copy establishes the pattern. Each further copy adds `length` matches.
+			if (this.#cycleMatches[length] >= (this.#threshold - 1) * length) detectedLength ??= length;
+		}
+		this.#recentCycleHashes.push(hash);
+		if (this.#recentCycleHashes.length > 3) this.#recentCycleHashes.shift();
+		return detectedLength;
 	}
 
 	#detection(

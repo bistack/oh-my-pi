@@ -27,6 +27,7 @@ export function renderToolCallLoopRedirect(detection: RepeatedToolCallDetection)
 	return prompt.render(template, {
 		tool_name: detection.toolName,
 		count: detection.count,
+		cycle_length: detection.cycleLength,
 		arguments_summary: detection.argumentsSummary,
 		result_summary: detection.resultSummary || "(no text result)",
 	});

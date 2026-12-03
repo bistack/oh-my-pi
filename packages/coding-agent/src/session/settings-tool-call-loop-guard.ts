@@ -30,7 +30,11 @@ export class SettingsToolCallLoopGuard {
 	}
 
 	/** Records one finished assistant turn; returns the repeat it completes, if any. */
-	recordTurn(settings: Settings, context: AgentTurnEndContext | undefined): RepeatedToolCallDetection | null {
+	recordTurn(
+		settings: Settings,
+		context: AgentTurnEndContext | undefined,
+		detectShortCycles = false,
+	): RepeatedToolCallDetection | null {
 		if (context?.message.role !== "assistant") return null;
 		return (
 			this.#active(settings)?.recordTurn({
@@ -38,6 +42,7 @@ export class SettingsToolCallLoopGuard {
 				toolResults: context.toolResults,
 				injectedContext: (context.additionalMessages?.length ?? 0) > 0,
 				unresolvedToolCallIds: context.unresolvedToolCallIds,
+				detectShortCycles,
 			}) ?? null
 		);
 	}

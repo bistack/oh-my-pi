@@ -1,7 +1,7 @@
 import { beforeAll, describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { toolCallResponse, useSessionHarness } from "./helpers/agent-session-8";
 
@@ -20,13 +20,18 @@ describe("AgentSession tool-call loop guard", () => {
 	}
 
 	/** Runs one prompt whose model makes `calls` in turn, then answers; returns the mock and the loop redirects. */
-	async function run(tool: AgentTool, calls: [string, Record<string, unknown>][], exemptTools?: string[]) {
+	function run(tool: AgentTool, calls: [string, Record<string, unknown>][], exemptTools?: string[]) {
+		return runResponses(
+			tool,
+			calls.map(([name, args], i) => toolCallResponse(name, args, `tc-${i}`)),
+			exemptTools,
+		);
+	}
+
+	async function runResponses(tool: AgentTool, responses: MockResponse[], exemptTools?: string[]) {
 		const mock = createMockModel({
 			provider: "openai",
-			responses: [
-				...calls.map(([name, args], i) => toolCallResponse(name, args, `tc-${i}`)),
-				{ content: ["Done."] },
-			],
+			responses: [...responses, { content: ["Done."] }],
 		});
 		const { session, settings } = harness.create({
 			mock,
@@ -61,6 +66,74 @@ describe("AgentSession tool-call loop guard", () => {
 		expect(lastContext).toContain("1263 passed, 4 skipped");
 		expect(redirects).toHaveLength(1);
 		expect(redirects[0]!.display).toBe(false);
+	});
+
+	it.each([
+		{
+			scenario: "two alternating batches of Git checks",
+			batches: [
+				["git status", "ls .git/modules"],
+				["git -C worktree status", "ls .git/worktrees"],
+			],
+			result: "Git metadata unavailable",
+		},
+		{
+			scenario: "three alternating batches of source reads",
+			batches: [
+				["sed -n '1,40p' cache.cpp", "sed -n '50,80p' cache.h"],
+				["sed -n '80,120p' cache.cpp", "sed -n '90,120p' cache.h"],
+				["sed -n '150,190p' cache.cpp", "sed -n '140,170p' cache.h"],
+			],
+			result: "unchanged source",
+		},
+	])("sends a redirect when the model repeats $scenario", async ({ batches, result }) => {
+		const responses: MockResponse[] = [...batches, ...batches].map(commands => ({
+			content: commands.map(command => ({ type: "toolCall", name: "bash", arguments: { command } })),
+		}));
+		const { mock, redirects } = await runResponses(mockTool("bash", result), responses);
+
+		expect(mock.calls).toHaveLength(responses.length + 1);
+		expect(JSON.stringify(mock.calls[responses.length - 1]!.context.messages)).not.toContain(
+			"tool_call_loop_detected",
+		);
+		expect(JSON.stringify(mock.calls[responses.length]!.context.messages)).toContain("tool_call_loop_detected");
+		expect(redirects).toHaveLength(1);
+	});
+
+	it("lets alternating tool calls continue when their results change", async () => {
+		let check = 0;
+		const tool: AgentTool = {
+			...mockTool("bash", ""),
+			execute: async () => ({ content: [{ type: "text", text: `Completed work: ${++check}` }] }),
+		};
+		const status: [string, Record<string, unknown>] = ["bash", { command: "git status" }];
+		const tests: [string, Record<string, unknown>] = ["bash", { command: "gh pr checks" }];
+		const { mock, redirects } = await run(tool, [status, tests, status, tests]);
+
+		expect(mock.calls).toHaveLength(5);
+		expect(redirects).toHaveLength(0);
+	});
+
+	it("ends the request with an error when the model continues cycling after the redirect", async () => {
+		const status: [string, Record<string, unknown>] = ["bash", { command: "git status" }];
+		const worktrees: [string, Record<string, unknown>] = ["bash", { command: "git worktree list" }];
+		const calls = [status, worktrees, status, worktrees, status, worktrees, status, worktrees];
+		const { mock, session, redirects } = await run(mockTool("bash", "unchanged"), calls);
+
+		expect(mock.calls).toHaveLength(calls.length);
+		expect(JSON.stringify(mock.calls[4]!.context.messages)).toContain("tool_call_loop_detected");
+		expect(redirects).toHaveLength(1);
+		expect(session.agent.state.messages.at(-1)).toMatchObject({
+			role: "assistant",
+			stopReason: "error",
+			errorFromAgentLoop: true,
+			errorMessage: expect.stringContaining("continued after a loop redirect"),
+		});
+
+		await session.prompt("new request");
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(calls.length + 1);
+		expect(session.agent.state.messages.at(-1)).toMatchObject({ role: "assistant", stopReason: "stop" });
 	});
 
 	it.each([

@@ -1,5 +1,9 @@
 <system-interrupt reason="tool_call_loop_detected">
+{% if cycle_length %}
+A {{cycle_length}}-turn tool-call cycle repeated {{count}} times with unchanged results. The latest `{{tool_name}}` call was:
+{% else %}
 The `{{tool_name}}` call pattern repeated for {{count}} consecutive turns:
+{% endif %}
 `{{arguments_summary}}`
 
 Last result (truncated): `{{result_summary}}`

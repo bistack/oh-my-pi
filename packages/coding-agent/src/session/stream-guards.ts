@@ -1,6 +1,7 @@
 import {
 	type Agent,
 	type AgentEvent,
+	AgentLoopError,
 	type AgentMessage,
 	type AgentTurnEndContext,
 	createToolScopedAbortReason,
@@ -202,7 +203,10 @@ export class LoopGuards {
 	 * model starts a tool call or a new prompt begins.
 	 */
 	#headerReminderSequence: number | undefined;
-	readonly #toolCallLoopGuard = new SettingsToolCallLoopGuard();
+	#cycleRedirectSequence: number | undefined;
+	readonly #toolCallLoopGuard = new SettingsToolCallLoopGuard(() => {
+		this.#cycleRedirectSequence = undefined;
+	});
 
 	constructor(host: StreamGuardsHost) {
 		this.#host = host;
@@ -210,8 +214,17 @@ export class LoopGuards {
 
 	/** Records a completed turn and injects a redirect when calls repeat. */
 	recordTurn(messages: AgentMessage[], context: AgentTurnEndContext | undefined): void {
-		const detection = this.#toolCallLoopGuard.recordTurn(this.#host.settings, context);
-		if (detection) this.#injectToolCallLoopRedirect(messages, detection);
+		const detection = this.#toolCallLoopGuard.recordTurn(this.#host.settings, context, true);
+		if (!detection) return;
+		if (detection.cycleLength !== undefined) {
+			const sequence = this.#host.promptSequence();
+			this.#toolCallLoopGuard.reset();
+			if (this.#cycleRedirectSequence === sequence) {
+				throw new AgentLoopError("Tool-call cycle continued after a loop redirect. Stopped the current request.");
+			}
+			this.#cycleRedirectSequence = sequence;
+		}
+		this.#injectToolCallLoopRedirect(messages, detection);
 	}
 
 	/** Feeds a streamed assistant event to the Gemini header-runaway detector. */
