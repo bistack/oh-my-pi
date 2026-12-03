@@ -252,6 +252,7 @@ export class ToolCallLoopGuard {
 		calls: readonly ToolCall[],
 		canonicalCalls: readonly string[],
 	): number | undefined {
+		// Extra context or missing results break the evidence that the turns are doing the same work.
 		if (turn.injectedContext || turn.unresolvedToolCallIds?.length) {
 			this.#resetShortCycles();
 			return undefined;
@@ -266,14 +267,18 @@ export class ToolCallLoopGuard {
 			// Match the model-visible output without provider IDs, timestamps or execution metadata.
 			pairs.push(JSON.stringify([canonicalCalls[index], result.isError, result.content]));
 		}
+		// Sort call/result pairs so reordering parallel calls leaves the fingerprint unchanged.
 		const hash = Bun.hash.xxHash64(JSON.stringify(pairs.sort()));
 		let detectedLength: number | undefined;
 		for (const length of SHORT_CYCLE_LENGTHS) {
 			const previous = this.#recentCycleHashes.at(-length);
+			// Count uninterrupted matches against the turn one cycle back.
 			this.#cycleMatches[length] = hash === previous ? this.#cycleMatches[length] + 1 : 0;
-			// The first copy establishes the pattern. Each further copy adds `length` matches.
+			// The first cycle establishes the pattern. At threshold 2, ABAB trips
+			// on turn 4 after two lag-2 matches: turn 3 matches 1, and turn 4 matches 2.
 			if (this.#cycleMatches[length] >= (this.#threshold - 1) * length) detectedLength ??= length;
 		}
+		// Only the last three fingerprints are needed, regardless of the repeat threshold.
 		this.#recentCycleHashes.push(hash);
 		if (this.#recentCycleHashes.length > 3) this.#recentCycleHashes.shift();
 		return detectedLength;
